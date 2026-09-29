@@ -28,26 +28,87 @@ model_at(model::AbstractMatrix, c, s) = Float64(model[c, s])
 function gain_ok(g::Vector{ComplexF64}, snr::Vector{Float64},
                  frac::Vector{Float64};
                  minsnr::Real=3.0, amp_window::Real=10.0, minfrac::Real=0.3)
+    why = fill(:absent, length(g))
     amps = [abs(x) for x in g if isfinite(abs(x)) && abs(x) > 0]
-    isempty(amps) && return falses(length(g))
+    isempty(amps) && return falses(length(g)), why
     med = median(amps)
-    [isfinite(abs(g[a])) && med / amp_window < abs(g[a]) < med * amp_window &&
-     snr[a] >= minsnr && frac[a] >= minfrac for a in eachindex(g)]
-end
-
-function amp_screen!(gains, ok; amp_window::Real=10.0)
-    amps = [abs(gains[i]) for i in eachindex(ok)
-            if ok[i] && isfinite(abs(gains[i]))]
-    isempty(amps) && return
-    med = median(amps)
-    for i in eachindex(ok)
-        ok[i] || continue
-        a = abs(gains[i])
-        if !(med / amp_window < a < med * amp_window)
-            ok[i] = false
-            gains[i] = complex(NaN, NaN)
+    good = falses(length(g))
+    for a in eachindex(g)
+        m = abs(g[a])
+        if !isfinite(m) || m == 0
+            why[a] = :absent
+        elseif frac[a] < minfrac
+            why[a] = :low_frac
+        elseif snr[a] < minsnr
+            why[a] = :low_snr
+        elseif !(med / amp_window < m < med * amp_window)
+            why[a] = :amp_window
+        else
+            why[a] = :ok
+            good[a] = true
         end
     end
+    good, why
+end
+
+
+function amp_screen!(gains, ok, reason=nothing; amp_window::Real=10.0,
+                     nsigma::Real=5.0, min_samples::Int=5)
+    reject!(i) = begin
+        ok[i] = false
+        gains[i] = complex(NaN, NaN)
+        reason === nothing || (reason[i] = :amp_window)
+    end
+
+    nrec, nchan, nspw, nant, ntime = size(gains)
+    amps = Float64[]
+    for s in 1:nspw, c in 1:nchan
+        empty!(amps)
+        for t in 1:ntime, a in 1:nant, r in 1:nrec
+            ok[r, c, s, a, t] || continue
+            x = abs(gains[r, c, s, a, t])
+            isfinite(x) && push!(amps, x)
+        end
+        isempty(amps) && continue
+        med = median(amps)
+        σe  = length(amps) >= min_samples ?
+              1.4826 * median(abs.(amps .- med)) : 0.0
+        for t in 1:ntime, a in 1:nant, r in 1:nrec
+            ok[r, c, s, a, t] || continue
+            x = abs(gains[r, c, s, a, t])
+            bad = !(isfinite(x) && med / amp_window < x < med * amp_window) ||
+                  (σe > 0 && abs(x - med) > nsigma * σe)
+            bad && reject!(CartesianIndex(r, c, s, a, t))
+        end
+    end
+
+    (nchan == 1 && ntime >= min_samples) || return
+    buf = Float64[]
+    idx = Int[]
+    for a in 1:nant, s in 1:nspw, r in 1:nrec
+        empty!(buf); empty!(idx)
+        for t in 1:ntime
+            ok[r, 1, s, a, t] || continue
+            x = abs(gains[r, 1, s, a, t])
+            isfinite(x) || continue
+            push!(buf, x); push!(idx, t)
+        end
+        length(buf) >= min_samples || continue
+        m  = median(buf)
+        σa = 1.4826 * median(abs.(buf .- m))
+        σa > 0 || continue
+        for (k, t) in enumerate(idx)
+            abs(buf[k] - m) > nsigma * σa && reject!(CartesianIndex(r, 1, s, a, t))
+        end
+    end
+end
+
+function tally_reasons(reason::AbstractArray{Symbol})
+    t = Dict{Symbol,Int}(:total => length(reason))
+    for r in reason
+        t[r] = get(t, r, 0) + 1
+    end
+    t
 end
 
 function accumulate_matrix(v::VisibilityDataset, i1, i2, nant::Int,
@@ -89,20 +150,10 @@ function accumulate_matrix(v::VisibilityDataset, i1, i2, nant::Int,
     Vs, Ws, nused ./ max(npossible, 1)
 end
 
-"""
-    solve_bandpass(v; refant=1, model=1.0) → GainTable
-
-Per-channel antenna gains (`:B`) from a calibrator `VisibilityDataset`,
-averaging over the full time range per channel Phases are referenced to `refant` 
-(an index into the SDM antenna vector; defaults to the first antenna present).
-
-The independent (spw, receptor, channel) solves run in parallel when Julia is
-started with threads.
-"""
 function solve_bandpass(v::VisibilityDataset; refant::Int=0,
                         model::Union{Real,AbstractMatrix}=1.0,
                         minsnr::Real=15.0, amp_window::Real=10.0,
-                        minfrac::Real=0.3)
+                        minfrac::Real=0.3, maxiter::Int=100, tol::Real=1e-10)
     ants, i1, i2 = solve_antennas(v)
     nant  = length(ants)
     npol  = Data.n_pol(v)
@@ -113,43 +164,42 @@ function solve_bandpass(v::VisibilityDataset; refant::Int=0,
 
     gains = fill(complex(NaN, NaN), nrec, nchan, nspw, nant, 1)
     ok   = fill(false, nrec, nchan, nspw, nant, 1)
+    sigma = fill(NaN, nrec, nchan, nspw, nant, 1)
+    reason = fill(:absent, nrec, nchan, nspw, nant, 1)
     jobs = [(s, r, p, c) for s in 1:nspw for (r, p) in enumerate(prods)
                          for c in 1:nchan]
     Threads.@threads for job in jobs
         s, r, p, c = job
         Vs, Ws, frac = accumulate_matrix(v, i1, i2, nant, p, s, c:c,
                                          1:Data.n_time(v), model)
-        g, conv, snr = stefcal(Vs, Ws; refant=ref)
-        conv || continue
-        good = gain_ok(g, snr, frac; minsnr, minfrac)
+        g, conv, snr = stefcal(Vs, Ws; refant=ref, maxiter, tol)
+        if !conv
+            reason[r, c, s, :, 1] .= all(iszero, frac) ? :absent : :no_converge
+            continue
+        end
+        good, why = gain_ok(g, snr, frac; minsnr, minfrac)
         for a in 1:nant
+            reason[r, c, s, a, 1] = why[a]
+            sigma[r, c, s, a, 1] = solution_sigma(g[a], snr[a])
             if good[a]
                 gains[r, c, s, a, 1] = g[a]
                 ok[r, c, s, a, 1] = true
             end
         end
     end
-    amp_screen!(gains, ok; amp_window)
+    amp_screen!(gains, ok, reason; amp_window)
     lo, hi = extrema(v.time_ns)
     mid = lo + (hi - lo) ÷ 2
-    GainTable(:B, ants, copy(v.spw_index), [mid], gains, ok)
+    GainTable(:B, ants, copy(v.spw_index), [mid], gains, ok, tally_reasons(reason),
+              sigma)
 end
 
-"""
-    solve_gains(v; solint_ns=0, refant=1, model=1.0) → GainTable
-
-Time-resolved antenna gains (`:G`) from a calibrator `VisibilityDataset`,
-averaging over all channels per solution interval. `solint_ns = 0` solves per
-integration otherwise integrations are grouped into intervals of `solint_ns`
-Apply the bandpass first (`applycal!(v, B)`) so the channel
-average is coherent.
-
-The independent (interval, spw, receptor) solves run in parallel when Julia is
-started with threads.
-"""
 function solve_gains(v::VisibilityDataset; solint_ns::Integer=0, refant::Int=0,
-                     model::Union{Real,AbstractMatrix}=1.0, minsnr::Real=15.0,
-                     amp_window::Real=3.0, minfrac::Real=0.3)
+                     model::Union{Real,AbstractMatrix}=1.0, mode::Symbol=:amphase,
+                     minsnr::Real=15.0, amp_window::Real=3.0, minfrac::Real=0.3,
+                     maxiter::Int=100, tol::Real=1e-10)
+    mode in (:amphase, :phase, :amp) ||
+        throw(ArgumentError("mode must be :amphase, :phase or :amp, got :$mode"))
     ants, i1, i2 = solve_antennas(v)
     nant  = length(ants)
     npol  = Data.n_pol(v)
@@ -162,6 +212,8 @@ function solve_gains(v::VisibilityDataset; solint_ns::Integer=0, refant::Int=0,
     nsol  = length(groups)
     gains = fill(complex(NaN, NaN), nrec, 1, nspw, nant, nsol)
     ok    = fill(false, nrec, 1, nspw, nant, nsol)
+    sigma = fill(NaN, nrec, 1, nspw, nant, nsol)
+    reason = fill(:absent, nrec, 1, nspw, nant, nsol)
     tmid  = Vector{Int64}(undef, nsol)
     for (k, tr) in enumerate(groups)
         tmid[k] = v.time_ns[tr[1]] + (v.time_ns[tr[end]] - v.time_ns[tr[1]]) ÷ 2  
@@ -172,18 +224,80 @@ function solve_gains(v::VisibilityDataset; solint_ns::Integer=0, refant::Int=0,
         k, s, r, p = job
         Vs, Ws, frac = accumulate_matrix(v, i1, i2, nant, p, s,
                                          1:Data.n_chan(v), groups[k], model)
-        g, conv, snr = stefcal(Vs, Ws; refant=ref)
-        conv || continue
-        good = gain_ok(g, snr, frac; minsnr, minfrac)
+        g, conv, snr = stefcal(Vs, Ws; refant=ref, maxiter, tol)
+        if !conv
+            reason[r, 1, s, :, k] .= all(iszero, frac) ? :absent : :no_converge
+            continue
+        end
+        good, why = gain_ok(g, snr, frac; minsnr, minfrac)
         for a in 1:nant
+            reason[r, 1, s, a, k] = why[a]
+            sigma[r, 1, s, a, k] = solution_sigma(g[a], snr[a])
             if good[a]
                 gains[r, 1, s, a, k] = g[a]
                 ok[r, 1, s, a, k] = true
             end
         end
     end
-    amp_screen!(gains, ok; amp_window)
-    GainTable(:G, ants, copy(v.spw_index), tmid, gains, ok)
+    amp_screen!(gains, ok, reason; amp_window)
+    restrict_mode!(gains, ok, mode, sigma)
+    GainTable(:G, ants, copy(v.spw_index), tmid, gains, ok, tally_reasons(reason),
+              sigma)
+end
+
+function solution_sigma(g::Complex, snr::Real)
+    a = abs(g)
+    (isfinite(a) && snr > 0) ? a / snr : NaN
+end
+
+function restrict_mode!(gains, ok, mode::Symbol, sigma = nothing)
+    mode === :amphase && return
+    for i in eachindex(ok)
+        ok[i] || continue
+        a = abs(gains[i])
+        a > 0 && isfinite(a) || continue
+        gains[i] = mode === :phase ? gains[i] / a : complex(a, 0.0)
+        sigma === nothing && continue
+        sigma[i] = mode === :phase ? sigma[i] / a : sigma[i] / sqrt(2)
+    end
+end
+
+function compose_gains(a::GainTable, b::GainTable)
+    (is_diagonal(a) && is_diagonal(b)) ||
+        throw(ArgumentError("compose_gains: both tables must be diagonal"))
+    a.antennas == b.antennas ||
+        throw(ArgumentError("compose_gains: tables have different antenna axes"))
+    a.spw_index == b.spw_index ||
+        throw(ArgumentError("compose_gains: tables have different spectral windows"))
+    size(a.gains, 1) == size(b.gains, 1) ||
+        throw(ArgumentError("compose_gains: tables have different receptor counts"))
+    nca, ncb = size(a.gains, 2), size(b.gains, 2)
+    (nca == ncb || nca == 1 || ncb == 1) ||
+        throw(DimensionMismatch("compose_gains: incompatible channel axes $nca and $ncb"))
+
+    rb = length(b.time_ns) == 1 ? (gains = b.gains, ok = b.ok, sigma = b.sigma) :
+         interpolate_gains(b, a.time_ns)
+    nc = max(nca, ncb)
+    nrec, _, nspw, nant, nt = size(a.gains)
+    gains = fill(complex(NaN, NaN), nrec, nc, nspw, nant, nt)
+    ok    = falses(nrec, nc, nspw, nant, nt)
+    sigma = fill(NaN, nrec, nc, nspw, nant, nt)
+    havesig = hasproperty(rb, :sigma)
+    for t in 1:nt, n in 1:nant, s in 1:nspw, c in 1:nc, r in 1:nrec
+        ca, cb = nca == 1 ? 1 : c, ncb == 1 ? 1 : c
+        tb = length(b.time_ns) == 1 ? 1 : t
+        (a.ok[r, ca, s, n, t] && rb.ok[r, cb, s, n, tb]) || continue
+        ga, gb = a.gains[r, ca, s, n, t], rb.gains[r, cb, s, n, tb]
+        gains[r, c, s, n, t] = ga * gb
+        ok[r, c, s, n, t] = true
+        havesig || continue
+        fa = a.sigma[r, ca, s, n, t] / abs(ga)
+        fb = rb.sigma[r, cb, s, n, tb] / abs(gb)
+        (isfinite(fa) && isfinite(fb)) || continue
+        sigma[r, c, s, n, t] = abs(ga * gb) * hypot(fa, fb)
+    end
+    GainTable(a.kind, copy(a.antennas), copy(a.spw_index), copy(a.time_ns), gains, ok,
+              merge_tallies((a, b)), sigma)
 end
 
 function accumulate_selfcal!(Vs, Ws, v::VisibilityDataset, model_vis,
@@ -217,20 +331,11 @@ function accumulate_selfcal!(Vs, Ws, v::VisibilityDataset, model_vis,
     nused ./ max(npossible, 1)
 end
 
-"""
-    solve_selfcal(v, model_vis; mode=:phase, solint_ns=0, refant=0, minsnr=3.0,
-                  combine_spw=false) → GainTable
-
-Self-calibration: time-resolved antenna gains (`:G`) solved against a sky
-model rather than a point source. `model_vis` holds the model visibility of
-every sample, shaped `(chan, spw, baseline, time)` produced from a CLEAN
-component image by `Imaging.predict_dataset_vis`. Each sample is divided by
-its model (weights scaled by |M|^2).
-"""
 function solve_selfcal(v::VisibilityDataset, model_vis::AbstractArray{<:Complex,4};
                        mode::Symbol=:phase, solint_ns::Integer=0, refant::Int=0,
                        minsnr::Real=3.0, combine_spw::Bool=false,
-                       amp_window::Real=3.0, minfrac::Real=0.3)
+                       amp_window::Real=3.0, minfrac::Real=0.3,
+                       maxiter::Int=100, tol::Real=1e-10)
     mode in (:phase, :amphase) ||
         throw(ArgumentError("mode must be :phase or :amphase"))
     size(model_vis) == (Data.n_chan(v), Data.n_spw(v), Data.n_baseline(v),
@@ -250,6 +355,8 @@ function solve_selfcal(v::VisibilityDataset, model_vis::AbstractArray{<:Complex,
     nsol  = length(groups)
     gains = fill(complex(NaN, NaN), nrec, 1, nspw, nant, nsol)
     ok    = falses(nrec, 1, nspw, nant, nsol)
+    sigma = fill(NaN, nrec, 1, nspw, nant, nsol)
+    reason = fill(:absent, nrec, 1, nspw, nant, nsol)
     tmid  = Vector{Int64}(undef, nsol)
     Vs = Matrix{ComplexF64}(undef, nant, nant)
     Ws = Matrix{Float64}(undef, nant, nant)
@@ -265,10 +372,20 @@ function solve_selfcal(v::VisibilityDataset, model_vis::AbstractArray{<:Complex,
                     Ws[j, i] = Ws[i, j]
                 end
             end
-            g, conv, snr = stefcal(Vs, Ws; refant=ref)
-            conv || continue
-            good = gain_ok(g, snr, frac; minsnr, minfrac)
+            g, conv, snr = stefcal(Vs, Ws; refant=ref, maxiter, tol)
+            if !conv
+                why0 = all(iszero, frac) ? :absent : :no_converge
+                for s in ss
+                    reason[r, 1, s, :, k] .= why0
+                end
+                continue
+            end
+            good, why = gain_ok(g, snr, frac; minsnr, minfrac)
             for a in 1:nant
+                for s in ss
+                    reason[r, 1, s, a, k] = why[a]
+                    sigma[r, 1, s, a, k] = solution_sigma(g[a], snr[a])
+                end
                 good[a] || continue
                 for s in ss
                     gains[r, 1, s, a, k] = g[a]
@@ -277,11 +394,8 @@ function solve_selfcal(v::VisibilityDataset, model_vis::AbstractArray{<:Complex,
             end
         end
     end
-    amp_screen!(gains, ok; amp_window)
-    if mode == :phase
-        for i in eachindex(gains)
-            ok[i] && (gains[i] /= abs(gains[i]))
-        end
-    end
-    GainTable(:G, ants, copy(v.spw_index), tmid, gains, collect(ok))
+    amp_screen!(gains, ok, reason; amp_window)
+    restrict_mode!(gains, ok, mode, sigma)
+    GainTable(:G, ants, copy(v.spw_index), tmid, gains, collect(ok),
+              tally_reasons(reason), collect(sigma))
 end

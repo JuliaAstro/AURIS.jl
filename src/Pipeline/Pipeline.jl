@@ -11,6 +11,7 @@ module Pipeline
 
 using Dates
 using LinearAlgebra: norm
+using Mmap
 using Statistics
 
 using ..Components

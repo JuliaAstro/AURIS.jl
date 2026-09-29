@@ -1,25 +1,9 @@
-"""
-    predict_vis(model, uv, cell) → Vector{ComplexF64}
-
-Model visibilities of a CLEAN component image `model` (npix×npix, same grid
-conventions as `dirty_image`) at the uv points (wavelengths).
-"""
 function predict_vis(model::AbstractMatrix{<:Real}, uv::AbstractMatrix, cell::Real)
     x = Matrix{Float64}(uv .* cell)
     p = plan_nfft(x, size(model))
     p * Matrix{ComplexF64}(model)
 end
 
-"""
-    predict_dataset_vis(v::VisibilityDataset, model, cell)
-        → Array{ComplexF32,4}
-
-Model visibilities of the component image `model` (npix×npix, grid conventions
-of `dirty_image`) for every sample of `v`, shaped `(chan, spw, baseline,
-time)` — the input `solve_selfcal` needs.  Each channel scales the metre
-baselines by ν/c, exactly as `uv_samples` does.  Prediction runs in time
-chunks to bound NFFT memory.
-"""
 function predict_dataset_vis(v::VisibilityDataset, model::AbstractMatrix{<:Real},
                              cell::Real; chunk_samples::Int=4_000_000)
     nchan, nspw = Data.n_chan(v), Data.n_spw(v)
@@ -50,53 +34,116 @@ function predict_dataset_vis(v::VisibilityDataset, model::AbstractMatrix{<:Real}
     out
 end
 
-"""
-    cs_clean(uv, vis, wt; npix, cell, gain=0.1, niter=2000, threshold=0.0,
-             nmajor=10, major_frac=0.15)
-        → (model, residual, restored, beam, iters)
-
-Cotton–Schwab CLEAN: Högbom minor cycles run on the residual image down to
-`major_frac × current peak` (or `threshold`), then the accumulated component
-model is degridded with `predict_vis` and subtracted from the visibilities
-before the next major cycle regrids the true residual.  Stops after `nmajor`
-major cycles, `niter` total components, or when the residual peak reaches
-`threshold`.
-"""
 function cs_clean(uv::AbstractMatrix, vis::AbstractVector, wt::AbstractVector;
                   npix::Int, cell::Real, gain::Real=0.1, niter::Int=2000,
-                  threshold::Real=0.0, nmajor::Int=10, major_frac::Real=0.15)
+                  threshold::Real=0.0, nsigma::Real=3.0,
+                  noise::Union{Nothing,Real}=nothing, nmajor::Int=10,
+                  major_frac::Real=0.15, chunk::Int=DEFAULT_CHUNK)
     iseven(npix) || throw(ArgumentError("npix must be even"))
-    x = Matrix{Float64}(uv .* cell)
-    mx = maximum(abs, x)
+    mx = uv_extent(uv) * cell
     mx < 0.5 || throw(ArgumentError(
         "uv samples exceed the grid Nyquist limit (max node $mx ≥ 0.5); " *
         "use cell ≤ $(cell * 0.499 / mx)"))
 
-    p     = plan_nfft(x, (npix, npix))
-    p2    = plan_nfft(x, (2 * npix, 2 * npix))
-    sumwt = sum(wt)
-    cwt   = Vector{ComplexF64}(complex.(wt))
-    psf2  = real.(adjoint(p2) * cwt) ./ sumwt
-    psf   = real.(adjoint(p) * cwt) ./ sumwt
+    sumwt = sum(Float64, wt)
+    psf2  = grid_psf(uv, wt, cell, 2 * npix; chunk) ./ sumwt
+    psf   = grid_psf(uv, wt, cell, npix; chunk) ./ sumwt
     beam  = fit_beam(psf, cell)
 
     model = zeros(npix, npix)
-    res   = real.(adjoint(p) * Vector{ComplexF64}(wt .* vis)) ./ sumwt
+    res   = zeros(npix, npix)
+    grid_adjoint!(res, uv, vis, wt, cell; chunk)
+    res ./= sumwt
     total = 0
+    floor0 = max(Float64(threshold),
+                 nsigma * (noise === nothing ? thermal_noise(wt) : Float64(noise)))
     for _ in 1:nmajor
         peak = maximum(abs, res)
-        peak <= threshold && break
-        mthr = max(threshold, major_frac * peak)
+        peak <= floor0 && break
+        mthr = max(floor0, major_frac * peak)
         dm, res, it = hogbom_clean(res, psf2; gain, niter = niter - total,
                                    threshold = mthr)
         it == 0 && break
         total += it
         model .+= dm
-        resid_vis = Vector{ComplexF64}(vis) .- p * Matrix{ComplexF64}(model)
-        res = real.(adjoint(p) * (wt .* resid_vis)) ./ sumwt
+        fill!(res, 0.0)
+        grid_residual!(res, model, uv, vis, wt, cell; chunk)
+        res ./= sumwt
         total >= niter && break
     end
     restored = restore(model, res, beam, cell)
     (model = model, residual = res, restored = restored, beam = beam,
      iters = total)
+end
+
+thermal_noise(wt::AbstractVector) = 1 / sqrt(sum(Float64, wt))
+
+function cs_clean_iquv(uv::AbstractMatrix, vis::AbstractMatrix, wt::AbstractVector;
+                       npix::Int, cell::Real, gain::Real=0.1, niter::Int=2000,
+                       threshold::Real=0.0, nsigma::Real=3.0,
+                       noise::Union{Nothing,Real}=nothing, nmajor::Int=10,
+                       major_frac::Real=0.15, chunk::Int=DEFAULT_CHUNK)
+    iseven(npix) || throw(ArgumentError("npix must be even"))
+    size(vis, 1) == 4 ||
+        throw(DimensionMismatch("vis must be 4×M (I, Q, U, V); got $(size(vis))"))
+    mx = uv_extent(uv) * cell
+    mx < 0.5 || throw(ArgumentError(
+        "uv samples exceed the grid Nyquist limit (max node $mx ≥ 0.5); " *
+        "use cell ≤ $(cell * 0.499 / mx)"))
+
+    sumwt = sum(Float64, wt)
+    psf2  = grid_psf(uv, wt, cell, 2 * npix; chunk) ./ sumwt
+    psf   = grid_psf(uv, wt, cell, npix; chunk) ./ sumwt
+    beam  = fit_beam(psf, cell)
+
+    res = zeros(npix, npix, 4)
+    grid_adjoint!(res, uv, vis, wt, cell; chunk)
+    res ./= sumwt
+    model = [zeros(npix, npix) for _ in 1:4]
+    iters = zeros(Int, 4)
+
+    "Regrid the residual of the current model — one pass over the samples, no buffer."
+    function remajor!()
+        fill!(res, 0.0)
+        grid_residual!(res, model, uv, vis, wt, cell; chunk)
+        res ./= sumwt
+    end
+
+    σ = noise === nothing ? thermal_noise(wt) : Float64(noise)
+    floor0 = max(Float64(threshold), nsigma * σ)
+
+    for _ in 1:nmajor
+        did = 0
+        for k in (1, 4)                       # I and V, independently
+            rk = view(res, :, :, k)
+            peak = maximum(abs, rk)
+            peak <= floor0 && continue
+            dm, r, it = hogbom_clean(rk, psf2; gain,
+                                     niter = niter - iters[k],
+                                     threshold = max(floor0, major_frac * peak))
+            it == 0 && continue
+            iters[k] += it; model[k] .+= dm; res[:, :, k] .= r; did += it
+        end
+        ppeak = maximum(hypot.(view(res, :, :, 2), view(res, :, :, 3)))
+        if ppeak > floor0                     # Q and U, jointly
+            mq, mu, rq, ru, it = hogbom_clean_qu(
+                view(res, :, :, 2), view(res, :, :, 3), psf2; gain,
+                niter = niter - max(iters[2], iters[3]),
+                threshold = max(floor0, major_frac * ppeak))
+            if it > 0
+                iters[2] += it; iters[3] += it
+                model[2] .+= mq; model[3] .+= mu
+                res[:, :, 2] .= rq; res[:, :, 3] .= ru
+                did += it
+            end
+        end
+        did == 0 && break
+        remajor!()
+        all(iters[k] >= niter for k in 1:4) && break
+    end
+
+    restored = cat((restore(model[k], view(res, :, :, k), beam, cell) for k in 1:4)...;
+                   dims = 3)
+    (model = cat(model...; dims = 3), residual = copy(res),
+     restored = restored, beam = beam, iters = iters, cell = Float64(cell))
 end

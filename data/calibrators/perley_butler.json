@@ -1,0 +1,41 @@
+{
+  "format": "auris.perley_butler/1",
+  "maintained": "by hand: these are the authoritative copies, see PROVENANCE.md",
+
+  "flux_scale": {
+    "reference": "Perley & Butler (2017), ApJS 230, 7, Table 7",
+    "doi": "10.3847/1538-4365/aa6df9",
+    "model": "log10(S/Jy) = sum_k coefficients[k] * x^(k-1), x = log10(nu/GHz)",
+    "valid_ghz": [0.05, 50.0],
+    "note": "The coefficients are in the paper's Table 7, which the CDS release does not carry. These seven sources are the ones table10.dat rates usable across the full VLA (0-5000 kilolambda); the other thirteen are resolved on 100-3000 arcsec scales and are not VLA flux calibrators except at the shortest spacings.",
+    "sources": {
+      "3C123": {"coefficients": [1.8017,-0.7884,-0.1035,-0.0248,0.009]},
+      "3C138": {"coefficients": [1.0088,-0.4981,-0.1552,-0.0102,0.0223]},
+      "3C147": {"coefficients": [1.4516,-0.6961,-0.2007,0.064,-0.0464,0.0289]},
+      "3C196": {"coefficients": [1.2872,-0.853,-0.1534,-0.02,0.0201]},
+      "3C286": {"coefficients": [1.2481,-0.4507,-0.1798,0.0357]},
+      "3C295": {"coefficients": [1.4701,-0.7658,-0.278,-0.0347,0.0399]},
+      "3C48": {"coefficients": [1.3253,-0.7553,-0.1914,0.0498]}
+    }
+  },
+
+  "polarisation": {
+    "reference": "Perley & Butler (2013), ApJS 206, 16",
+    "via": "VLA Observing Guide, polarimetry section, Table 8.2.6",
+    "url": "https://science.nrao.edu/facilities/vla/docs/manuals/obsguide/modes/pol",
+    "retrieved": "2026-09-07",
+    "model": "linear interpolation in log10(nu/GHz), clamped at both ends",
+    "sources": {
+      "3C138": {
+        "freq_ghz": [1.05,1.45,1.64,1.95,2.45,2.95,3.25,4.5,5.0,6.5,7.25,8.1,8.8,12.8,13.7,14.6,15.5,18.1,19.0,22.4,23.3,36.5,43.5],
+        "fracpol_percent": [5.6,7.5,8.4,9.0,10.4,10.7,10.0,10.0,10.4,9.8,10.0,10.4,10.1,8.4,7.9,7.7,7.4,6.7,6.5,6.7,6.6,6.6,6.5],
+        "polangle_deg": [-14.0,-11.0,-10.0,-10.0,-9.0,-10.0,-10.0,-11.0,-11.0,-12.0,-12.0,-10.0,-8.0,-7.0,-7.0,-8.0,-9.0,-12.0,-13.0,-16.0,-17.0,-24.0,-27.0]
+      },
+      "3C286": {
+        "freq_ghz": [1.05,1.45,1.64,1.95,2.45,2.95,3.25,3.75,4.5,5.0,6.5,7.25,8.1,8.8,12.8,13.7,14.6,15.5,18.1,19.0,22.4,23.3,36.5,43.5],
+        "fracpol_percent": [8.6,9.5,9.9,10.1,10.5,10.8,10.9,11.1,11.3,11.4,11.6,11.7,11.9,11.9,11.9,11.9,12.1,12.2,12.5,12.5,12.6,12.6,13.1,13.2],
+        "polangle_deg": [33.0,33.0,33.0,33.0,33.0,33.0,33.0,33.0,33.0,33.0,33.0,33.0,34.0,34.0,34.0,34.0,34.0,34.0,34.0,35.0,35.0,35.0,36.0,36.0]
+      }
+    }
+  }
+}

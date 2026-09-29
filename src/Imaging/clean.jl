@@ -1,24 +1,9 @@
-"""
-    dirty_beam(uv, wt; npix, cell) → Matrix{Float64}
-
-PSF only (adjoint NFFT of the weights), normalised to 1 at the centre.  Grid it
-at `npix = 2 × image npix` for use with `hogbom_clean`.
-"""
 function dirty_beam(uv::AbstractMatrix, wt::AbstractVector;
                     npix::Int, cell::Real)
     d = dirty_image(uv, ones(ComplexF64, length(wt)), wt; npix, cell)
     d.psf
 end
 
-"""
-    hogbom_clean(dirty, psf; gain=0.1, niter=1000, threshold=0.0)
-        → (model, residual, iters)
-
-Högbom CLEAN: repeatedly locate the absolute peak of the residual, add
-`gain × peak` to the model at that pixel, and subtract the centred-PSF copy.
-Stops after `niter` iterations or when |peak| < `threshold`.  `psf` must be at
-least `2×size(dirty) − 1` in each axis (see `dirty_beam`).
-"""
 function hogbom_clean(dirty::AbstractMatrix, psf::AbstractMatrix;
                       gain::Real=0.1, niter::Int=1000, threshold::Real=0.0)
     all(size(psf) .>= 2 .* size(dirty) .- 1) ||
@@ -72,13 +57,6 @@ function _subtract_peak_cols!(res::Matrix{Float64}, psf::AbstractMatrix,
     (bv, bi)
 end
 
-"""
-    fit_beam(psf, cell) → (bmaj, bmin, bpa)
-
-Elliptical-Gaussian fit to the PSF main lobe (least squares on log(psf) over
-the pixels above 0.35 of the peak around the centre).  Returns FWHM major/minor
-axes in radians and the position angle in radians.
-"""
 function fit_beam(psf::AbstractMatrix, cell::Real)
     c0 = size(psf) .÷ 2 .+ 1
     box = max(3, round(Int, size(psf, 1) / 16))
@@ -105,12 +83,6 @@ function fit_beam(psf::AbstractMatrix, cell::Real)
     fwhm(λ1), fwhm(λ2), bpa
 end
 
-"""
-    restore(model, residual, beam, cell) → Matrix{Float64}
-
-Convolve the CLEAN component `model` with the elliptical-Gaussian restoring
-`beam` (from `fit_beam`) and add the `residual`.
-"""
 function restore(model::AbstractMatrix, residual::AbstractMatrix,
                  beam::Tuple{<:Real,<:Real,<:Real}, cell::Real)
     bmaj, bmin, bpa = beam
@@ -132,4 +104,52 @@ function restore(model::AbstractMatrix, residual::AbstractMatrix,
         end
     end
     out
+end
+
+function hogbom_clean_qu(dq::AbstractMatrix, du::AbstractMatrix, psf::AbstractMatrix;
+                         gain::Real=0.1, niter::Int=1000, threshold::Real=0.0)
+    all(size(psf) .>= 2 .* size(dq) .- 1) ||
+        throw(ArgumentError("psf must be ≥ 2*size(dirty)-1 (grid it at 2×npix)"))
+    size(dq) == size(du) || throw(DimensionMismatch("Q and U images differ in size"))
+    resq, resu = Matrix{Float64}(dq), Matrix{Float64}(du)
+    modelq, modelu = zeros(size(resq)), zeros(size(resu))
+    pc = CartesianIndex(size(psf) .÷ 2 .+ 1)
+    iters = 0
+    pk = _ppeak(resq, resu)
+    for _ in 1:niter
+        p = hypot(resq[pk], resu[pk])
+        p <= threshold && break
+        iters += 1
+        aq, au = gain * resq[pk], gain * resu[pk]
+        modelq[pk] += aq
+        modelu[pk] += au
+        pk = _subtract_peak_qu!(resq, resu, psf, pc - pk, aq, au)
+    end
+    modelq, modelu, resq, resu, iters
+end
+
+function _ppeak(q::AbstractMatrix, u::AbstractMatrix)
+    bv, bi = -1.0, CartesianIndex(1, 1)
+    @inbounds for I in CartesianIndices(q)
+        a = hypot(q[I], u[I])
+        a > bv && ((bv, bi) = (a, I))
+    end
+    bi
+end
+
+function _subtract_peak_qu!(resq::Matrix{Float64}, resu::Matrix{Float64},
+                            psf::AbstractMatrix, off::CartesianIndex{2},
+                            aq::Float64, au::Float64)
+    o1, o2 = Tuple(off)
+    bv, bi = -1.0, CartesianIndex(1, 1)
+    @inbounds for j in axes(resq, 2), i in axes(resq, 1)
+        p = psf[i + o1, j + o2]
+        q = resq[i, j] - aq * p
+        u = resu[i, j] - au * p
+        resq[i, j] = q
+        resu[i, j] = u
+        a = hypot(q, u)
+        a > bv && ((bv, bi) = (a, CartesianIndex(i, j)))
+    end
+    bi
 end

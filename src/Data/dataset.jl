@@ -1,9 +1,3 @@
-"""
-    baseline_pairs(n) → Vector{Tuple{Int,Int}}
-
-BDF triangular baseline ordering over `n` antenna slots:
-(1,2), (1,3), (2,3), (1,4), (2,4), (3,4), …  (1-based slot indices, ant1 < ant2).
-"""
 function baseline_pairs(n::Integer)
     pairs = Vector{Tuple{Int,Int}}(undef, n * (n - 1) ÷ 2)
     k = 1
@@ -14,14 +8,6 @@ function baseline_pairs(n::Integer)
     pairs
 end
 
-"""
-    VisibilityDataset
-
-Calibration/imaging-ready visibilities for one field and one correlator
-configuration, concatenated in time over one or more scans.
-
-Axes of `vis`/`flags`: `(pol, chan, spw, baseline, time)` (BDF-native order).
-"""
 struct VisibilityDataset{T<:Complex}
     field_id   :: String
     field_name :: String
@@ -33,6 +19,11 @@ struct VisibilityDataset{T<:Complex}
     interval   :: Vector{Float64}
     antenna1   :: Vector{Int}
     antenna2   :: Vector{Int}
+    antenna_ids    :: Vector{Int}
+    antenna_pos    :: Matrix{Float64}    # 3 × n_ant, ITRF metres
+    receptor_angle :: Matrix{Float64}    # n_rec × n_ant, radians (Feed.receptorAngle)
+    mount          :: Symbol             # :altaz or :equatorial
+    corr_type      :: Vector{Symbol}     # :RR :RL :LR :LL, or :XX :XY :YX :YY
     spw_index  :: Vector{Int}
     freqs      :: Matrix{Float64}
     chan_width :: Vector{Float64}
@@ -73,7 +64,6 @@ field_by_id(ds::SDM.SDMDataset, field_id::AbstractString) =
 id_index(s::AbstractString) =
     (m = match(r"_(\d+)$", s); m === nothing ? 0 : parse(Int, m.captures[1]))
 
-# ConfigDescription row referenced by a Main row.
 function config_for(ds::SDM.SDMDataset, main::Main)
     i = findfirst(c -> c.configDescriptionID == main.configDescriptionID,
                   ds.configDescriptions)
@@ -81,15 +71,11 @@ function config_for(ds::SDM.SDMDataset, main::Main)
     ds.configDescriptions[i]
 end
 
-# Antenna slots: BDF antenna order is the ConfigDescription antennaId order.
-# Returns indices into ds.antennas, one per slot.
 function antenna_slots(ds::SDM.SDMDataset, cd)
     by_number = Dict(a.number => i for (i, a) in enumerate(ds.antennas))
     [by_number[id_index(aid)] for aid in cd.antennaID]
 end
 
-# BDF spw slots: the ConfigDescription dataDescriptionId order defines the spw
-# axis.  Returns indices into ds.spws, one per slot.
 function spw_slots(ds::SDM.SDMDataset, cd, n_spw::Int)
     dd_by_id  = Dict(d.raw["dataDescriptionId"] => d for d in ds.datadescs)
     spw_by_id = Dict(s.raw["spectralWindowId"] => i for (i, s) in enumerate(ds.spws))
@@ -97,6 +83,37 @@ function spw_slots(ds::SDM.SDMDataset, cd, n_spw::Int)
     length(slots) == n_spw ? slots :
         (@warn "ConfigDescription lists $(length(slots)) spws, BDF has $n_spw; using 1:$n_spw";
          collect(1:n_spw))
+end
+
+function receptor_angles(ds::SDM.SDMDataset, slots::Vector{Int}, nrec::Int)
+    out = zeros(Float64, nrec, length(slots))
+    isempty(ds.feeds) && return out
+    by_ant = Dict{Int,Vector{Float64}}()
+    for f in ds.feeds
+        a = id_index(f.antennaID)
+        (haskey(by_ant, a) || f.receptorAngle === nothing) && continue
+        by_ant[a] = Float64.(vec(f.receptorAngle))
+    end
+    for (k, s) in enumerate(slots)
+        ang = get(by_ant, ds.antennas[s].number, nothing)
+        ang === nothing && continue
+        for r in 1:min(nrec, length(ang))
+            out[r, k] = ang[r]
+        end
+    end
+    out
+end
+
+function corr_types(ds::SDM.SDMDataset, cd, npol::Int)
+    fallback = [:RR, :RL, :LR, :LL][1:min(npol, 4)]
+    npol == 2 && (fallback = [:RR, :LL])
+    isempty(cd.dataDescriptionID) && return fallback
+    di = id_index(cd.dataDescriptionID[1]) + 1
+    1 <= di <= length(ds.datadescs) || return fallback
+    pi = id_index(ds.datadescs[di].polarID) + 1
+    1 <= pi <= length(ds.polarizations) || return fallback
+    ct = Symbol.(uppercase.(string.(ds.polarizations[pi].corrType)))
+    length(ct) == npol ? ct : fallback
 end
 
 # Online flags (Flag.xml)
@@ -126,18 +143,6 @@ function apply_online_flags!(flags::Array{Bool,5}, ds::SDM.SDMDataset,
     nflagged
 end
 
-"""
-    load_visibility_dataset(ds, mains; dut1=0.0, eop=nothing) → VisibilityDataset
-    load_visibility_dataset(ds, main; ...)
-    load_visibility_dataset(ds; field=..., intent=..., scans=..., ...)
-
-Load the BDF binaries for the given `Main` rows (all must share one field and
-one ConfigDescription) into a `VisibilityDataset`: complex visibilities, flags
-initialised from `Flag.xml` plus exact-zero samples, initial weights
-Δν_chan × Δt, and UVWs from the full ITRF→J2000 rotation (see `uvw!`;
-`dut1`/`eop` refine Earth orientation).  `T` selects the visibility storage
-type (default `Complex{Float16}`.
-"""
 function load_visibility_dataset(ds::SDM.SDMDataset, mains::Vector{Main};
                                  T::Type{<:Complex}=Complex{Float16},
                                  dut1::Real=0.0, eop=nothing)
@@ -154,7 +159,6 @@ function load_visibility_dataset(ds::SDM.SDMDataset, mains::Vector{Main};
     cd    = config_for(ds, mains[1])
     slots = antenna_slots(ds, cd)
 
-    # Per-integration metadata across all Main rows (one BDF file each).
     bdfs = [SDM.open_bdf(ds, m) for m in mains]
     try
         nbl, nspw, nchan, npol =
@@ -204,7 +208,8 @@ function load_visibility_dataset(ds::SDM.SDMDataset, mains::Vector{Main};
         end
 
         # UVWs: one ITRF→J2000 rotation per integration, projected per baseline.
-        positions = reduce(hcat, ds.antennas[s].position for s in slots)  # 3×n_ant
+        # The positions are kept on the dataset afterwards — the feed angle needs them.
+        positions = Matrix{Float64}(reduce(hcat, ds.antennas[s].position for s in slots))
         B = Matrix{Float64}(undef, 3, nbl)
         for (k, (i, j)) in enumerate(pairs)
             B[:, k] = positions[:, j] .- positions[:, i]   # r(ant2) − r(ant1)
@@ -221,7 +226,12 @@ function load_visibility_dataset(ds::SDM.SDMDataset, mains::Vector{Main};
         return VisibilityDataset(
             mains[1].fieldID, field.name, ra, dec,
             scan, time_ns, jd_utc, interval_s,
-            ant1, ant2, spws, freqs, chanw,
+            ant1, ant2, slots, positions,
+            receptor_angles(ds, slots, npol == 1 ? 1 : 2),
+            mount_kind(ds.observation === nothing ? nothing :
+                       ds.observation.telescopeName),
+            corr_types(ds, cd, npol),
+            spws, freqs, chanw,
             vis, flags, weights, uvw)
     finally
         foreach(close, bdfs)

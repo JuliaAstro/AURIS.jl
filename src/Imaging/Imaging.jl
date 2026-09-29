@@ -2,6 +2,8 @@
     Imaging
   * `gridding.jl` – `uv_samples`, `dirty_image` (NFFT), `dirty_image_dft`
                     (direct-sum reference used to validate the fast path).
+  * `chunked.jl`  – block-at-a-time gridding and degridding, so NFFT plan memory
+                    depends on `chunk` rather than on the length of the observation.
   * `clean.jl`    – Högbom CLEAN, PSF main-lobe beam fit, restoration.
   * `csclean.jl`  – `predict_vis` (forward NFFT degridding) and `cs_clean`
                     (Cotton–Schwab major/minor cycles).
@@ -13,6 +15,7 @@
 module Imaging
 
 using NFFT
+using Statistics: median
 using PrecompileTools: @compile_workload
 using FITSFiles
 using FITSFiles: Card, HDU
@@ -22,20 +25,23 @@ using ..Data: VisibilityDataset
 
 include("gridding.jl")
 include("weighting.jl")
+include("chunked.jl")
 include("clean.jl")
 include("csclean.jl")
 include("wstack.jl")
 include("fits.jl")
 
-export uv_samples, uvw_samples, dirty_image, dirty_image_dft, nyquist_cell
+export uv_samples, uvw_samples, uvw_samples!, stokes_samples, stokes_samples!,
+       count_samples, dirty_image, dirty_image_dft,
+       nyquist_cell, chan_groups, smearing_chanavg
+export grid_adjoint!, grid_psf, grid_residual!, degrid_subtract!, uv_extent,
+       DEFAULT_CHUNK
 export briggs_weights
-export dirty_beam, hogbom_clean, fit_beam, restore
-export predict_vis, predict_dataset_vis, cs_clean
+export dirty_beam, hogbom_clean, hogbom_clean_qu, fit_beam, restore
+export predict_vis, predict_dataset_vis, cs_clean, cs_clean_iquv, thermal_noise
 export dirty_image_w, dirty_image_wdft, predict_vis_w, cs_clean_w
 export write_fits
 
-# Loading this package's dependency stack invalidates NFFT's precompiled
-# convolution kernels, so they recompile at first use. This helps.
 @compile_workload begin
     let n = 48
         θ  = [2π * k / n for k in 1:n]

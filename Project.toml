@@ -6,30 +6,46 @@ authors = ["Paul Barrett", "Paul Tiede", "James McGarry", "Will Golay"]
 [deps]
 Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 FITSFiles = "358a0a88-3548-4ad6-b652-8bdbf64af8e5"
+JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
 NFFT = "efe261a4-0d2b-5849-be55-fc731d526b0d"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SDMTables = "fdc006e3-39c4-41ba-8394-c9b86dc999e9"
 SatelliteToolboxTransformations = "6b019ec1-7a1e-4f04-96c7-a9db1ca5514d"
+ScienceDataModel = "5cf773e8-b7de-4913-852a-9bff252c1f46"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
+[weakdeps]
+Comrade = "99d987ce-9a1e-4df8-bc0b-1ea019aa547b"
+StructArrays = "09ab397b-f2b6-538f-b94a-2f83cf4a842a"
+
+[extensions]
+AURISComradeExt = ["Comrade", "StructArrays"]
+
 [compat]
+Comrade = "0.11.33"
 Dates = "1"
 FITSFiles = "0.3"
+JSON3 = "1"
 LinearAlgebra = "1"
 Mmap = "1"
 NFFT = "0.14.3"
 PrecompileTools = "1"
+Printf = "1"
+Random = "1"
 SatelliteToolboxTransformations = "1"
+ScienceDataModel = "0.1"
 StaticArrays = "1"
 Statistics = "1"
+StructArrays = "0.5, 0.6, 0.7"
 julia = "1.10"
 
 [extras]
-LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
-Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["Test", "LinearAlgebra", "Statistics"]
+test = ["Test", "JSON3", "LinearAlgebra", "Random", "Statistics", "Printf", "Dates"]

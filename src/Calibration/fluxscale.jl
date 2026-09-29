@@ -26,13 +26,58 @@ function setjy_model(v::VisibilityDataset)
     S
 end
 
-function fluxscale(G_sec::GainTable, G_prim::GainTable)
+function median_se(x::AbstractVector{<:Real})
+    n = length(x)
+    n < 2 && return NaN
+    m = median(x)
+    1.2533 * 1.4826 * median(abs.(x .- m)) / sqrt(n)
+end
+
+function spectral_fit(ν::AbstractVector{<:Real}, S::AbstractVector{<:Real},
+                      σ::AbstractVector{<:Real})
+    good = [k for k in eachindex(S) if isfinite(S[k]) && S[k] > 0 && isfinite(ν[k]) &&
+                                       ν[k] > 0]
+    isempty(good) && return (S0 = NaN, alpha = NaN, S0_err = NaN, alpha_err = NaN,
+                             ref_freq = NaN, chi2red = NaN, n = 0)
+    x = log.(Float64.(ν[good]))
+    y = log.(Float64.(S[good]))
+    e = [isfinite(σ[k]) && σ[k] > 0 ? σ[k] / S[k] : NaN for k in good]
+    all(isnan, e) && (e = ones(length(good)))
+    w = [isfinite(v) && v > 0 ? 1 / v^2 : 0.0 for v in e]
+    sum(w) > 0 || (w = ones(length(good)))
+
+    x0 = sum(w .* x) / sum(w)                 
+    ν0 = exp(x0)
+    if length(good) < 2
+        S0 = exp(sum(w .* y) / sum(w))
+        return (S0 = S0, alpha = NaN, S0_err = S0 * (isnan(e[1]) ? NaN : e[1]),
+                alpha_err = NaN, ref_freq = ν0, chi2red = NaN, n = length(good))
+    end
+
+    dx  = x .- x0
+    Sw  = sum(w)
+    Sxx = sum(w .* dx .^ 2)
+    a   = sum(w .* y) / Sw                    
+    b   = Sxx > 0 ? sum(w .* dx .* y) / Sxx : 0.0
+    r   = y .- (a .+ b .* dx)
+    dof = max(length(good) - 2, 1)
+    χ2  = sum(w .* r .^ 2) / dof
+    scale = length(good) > 2 ? sqrt(max(χ2, 1.0)) : 1.0
+    S0  = exp(a)
+    (S0 = S0, alpha = Sxx > 0 ? b : NaN,
+     S0_err = S0 * scale / sqrt(Sw),
+     alpha_err = Sxx > 0 ? scale / sqrt(Sxx) : NaN,
+     ref_freq = ν0, chi2red = χ2, n = length(good))
+end
+
+function fluxscale(G_sec::GainTable, G_prim::GainTable;
+                   freqs::Union{Nothing,AbstractVector{<:Real}}=nothing)
     nrec, _, nspw, nant, ntime = size(G_sec.gains)
     ant_p = Dict(a => k for (k, a) in enumerate(G_prim.antennas))
     spw_p = Dict(s => k for (k, s) in enumerate(G_prim.spw_index))
 
-    # Instrument gain amplitude from the primary: median over its times.
     flux = fill(NaN, nrec, nspw)
+    err  = fill(NaN, nrec, nspw)
     for s in 1:nspw, r in 1:nrec
         sp = get(spw_p, G_sec.spw_index[s], 0)
         sp == 0 && continue
@@ -50,19 +95,31 @@ function fluxscale(G_sec::GainTable, G_prim::GainTable)
                 push!(ratios, abs2(G_sec.gains[r, 1, s, a, t]) / g0^2)
             end
         end
-        isempty(ratios) || (flux[r, s] = median(ratios))
+        isempty(ratios) && continue
+        flux[r, s] = median(ratios)
+        err[r, s]  = median_se(ratios)
     end
 
     gains = copy(G_sec.gains)
     ok    = copy(G_sec.ok)
+    sigma = copy(G_sec.sigma)
     for s in 1:nspw, r in 1:nrec
         if isnan(flux[r, s]) || flux[r, s] <= 0
             ok[r, :, s, :, :] .= false
         else
             gains[r, :, s, :, :] ./= sqrt(flux[r, s])
+            sigma[r, :, s, :, :] ./= sqrt(flux[r, s])
         end
     end
-    (flux = flux,
+
+    Sspw = [mean(filter(isfinite, view(flux, :, s))) for s in 1:nspw]
+    Espw = [(e = filter(isfinite, view(err, :, s));
+             isempty(e) ? NaN : sqrt(sum(abs2, e)) / length(e)) for s in 1:nspw]
+    fit = spectral_fit(freqs === nothing ? fill(NaN, nspw) : freqs, Sspw, Espw)
+
+    (flux = flux, err = err, spw_flux = Sspw, spw_err = Espw,
+     S0 = fit.S0, alpha = fit.alpha, S0_err = fit.S0_err, alpha_err = fit.alpha_err,
+     ref_freq = fit.ref_freq, chi2red = fit.chi2red,
      table = GainTable(G_sec.kind, copy(G_sec.antennas), copy(G_sec.spw_index),
-                       copy(G_sec.time_ns), gains, ok))
+                       copy(G_sec.time_ns), gains, ok, copy(G_sec.tally), sigma))
 end

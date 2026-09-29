@@ -141,17 +141,53 @@ function scan_bdf_structure(path::String, cross_size::Int, auto_size::Int)
     integrations
 end
 
+function bdf_geometry(dataset::SDMDataset, main::Main)
+    n_ant  = dataset.n_antenna
+    n_spw  = dataset.n_spw
+    n_chan = dataset.n_chan
+    n_xpol = dataset.n_cross_pol
+    n_apol = dataset.n_auto_pol
+
+    ci = findfirst(c -> c.configDescriptionID == main.configDescriptionID,
+                   dataset.configDescriptions)
+    ci === nothing && return (n_ant, n_spw, n_chan, n_xpol, n_apol)
+    cd = dataset.configDescriptions[ci]
+
+    isempty(cd.antennaID) || (n_ant = length(cd.antennaID))
+    isempty(cd.dataDescriptionID) && return (n_ant, n_spw, n_chan, n_xpol, n_apol)
+    n_spw = length(cd.dataDescriptionID)
+
+    dd_of(ddid) = (k = id_index(ddid) + 1;
+                   1 <= k <= length(dataset.datadescs) ? dataset.datadescs[k] : nothing)
+    chans = Int[]
+    for ddid in cd.dataDescriptionID
+        dd = dd_of(ddid); dd === nothing && continue
+        si = findfirst(s -> s.raw["spectralWindowId"] == dd.spwID, dataset.spws)
+        si === nothing || push!(chans, dataset.spws[si].numChan)
+    end
+    isempty(chans) || allequal(chans) ||
+        error("this BDF mixes spectral windows of $(unique(chans)) channels; " *
+              "the BDF layout requires one channel count across all of them")
+    isempty(chans) || (n_chan = chans[1])
+
+    dd = dd_of(cd.dataDescriptionID[1])
+    if dd !== nothing
+        pk = id_index(dd.polarID) + 1
+        if 1 <= pk <= length(dataset.polarizations)
+            n_xpol = dataset.polarizations[pk].numCorr
+            n_apol = n_xpol == 4 ? 3 : n_xpol
+        end
+    end
+    (n_ant, n_spw, n_chan, n_xpol, n_apol)
+end
+
 # Public API 
 function open_bdf(dataset::SDMDataset, main::Main)
     path = bdf_path(dataset, main)
     isfile(path) || error("BDF file not found: $path")
 
-    n_ant  = dataset.n_antenna
+    n_ant, n_spw, n_chan, n_xpol, n_apol = bdf_geometry(dataset, main)
     n_bl   = n_ant * (n_ant - 1) ÷ 2
-    n_spw  = dataset.n_spw
-    n_chan = dataset.n_chan
-    n_xpol = dataset.n_cross_pol
-    n_apol = dataset.n_auto_pol
 
     xsize = cross_data_size(n_bl, n_spw, n_chan, n_xpol)
     asize = auto_data_size(n_ant, n_spw, n_chan, n_apol)
